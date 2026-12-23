@@ -46,9 +46,16 @@
           },
           "playerClients": {
             "type": "string",
-            "title": "YouTube player clients",
-            "description": "The YouTube player clients yt-dlp extracts with, comma-separated. The default, ios_producer, is served without pre-roll ads, so downloads start at once; leave empty to use yt-dlp's own choice. A download the configured clients cannot get is tried once more with yt-dlp's defaults.",
+            "title": "Fast-start YouTube player clients",
+            "description": "The YouTube player clients fast-start and prewarm searches extract with, comma-separated. The default, ios_producer, is served without pre-roll ads, so playback starts at once; leave empty to use yt-dlp's own choice. A download the configured clients cannot get is tried once more with yt-dlp's defaults.",
             "default": "ios_producer",
+            "pattern": "^[a-z_,]*$"
+          },
+          "qualityPlayerClients": {
+            "type": "string",
+            "title": "Quality YouTube player clients",
+            "description": "The YouTube player clients quality (background) searches extract with, comma-separated. Leave empty, the default, to use yt-dlp's own clients, which offer Opus audio at a higher bitrate so lossless-preferred and compact profiles can use YouTube copies.",
+            "default": "",
             "pattern": "^[a-z_,]*$"
           }
         }
@@ -59,7 +66,8 @@
           { "type": "Control", "scope": "#/properties/searchCount" },
           { "type": "Control", "scope": "#/properties/searchPrefix" },
           { "type": "Control", "scope": "#/properties/downloadTimeoutSecs" },
-          { "type": "Control", "scope": "#/properties/playerClients" }
+          { "type": "Control", "scope": "#/properties/playerClients" },
+          { "type": "Control", "scope": "#/properties/qualityPlayerClients" }
         ]
       }
     },

@@ -167,7 +167,7 @@ impl StoredCandidate {
 /// Parses one complete output line of a search that wrote no info JSON.
 #[cfg(test)]
 pub fn parse_line(line: &str) -> Result<Option<StoredCandidate>, String> {
-    parse_line_in(line, None)
+    parse_line_in(line, None, "")
 }
 
 /// Parses one complete output line.
@@ -177,6 +177,9 @@ pub fn parse_line(line: &str) -> Result<Option<StoredCandidate>, String> {
 /// - `line`: one line of `yt-dlp --print` output.
 /// - `info_dir`: the staging-relative folder the search wrote each result's
 ///   `<id>.info.json` into, or `None` when it wrote none.
+/// - `player_clients`: the YouTube player clients the search extracted with,
+///   comma-separated; empty leaves the choice to yt-dlp. The candidate token
+///   carries it so the download extracts with the same clients.
 ///
 /// # Returns
 ///
@@ -194,6 +197,7 @@ pub fn parse_line(line: &str) -> Result<Option<StoredCandidate>, String> {
 pub fn parse_line_in(
     line: &str,
     info_dir: Option<&str>,
+    player_clients: &str,
 ) -> Result<Option<StoredCandidate>, String> {
     let line = line.trim();
     if line.is_empty() {
@@ -205,11 +209,15 @@ pub fn parse_line_in(
             excerpt(line)
         )
     })?;
-    Ok(candidate_from(video, info_dir))
+    Ok(candidate_from(video, info_dir, player_clients))
 }
 
 /// Builds a candidate from one parsed result.
-fn candidate_from(video: Video, info_dir: Option<&str>) -> Option<StoredCandidate> {
+fn candidate_from(
+    video: Video,
+    info_dir: Option<&str>,
+    player_clients: &str,
+) -> Option<StoredCandidate> {
     if video.id.is_empty() || video.title.is_empty() || video.format_id.is_empty() {
         return None;
     }
@@ -225,6 +233,7 @@ fn candidate_from(video: Video, info_dir: Option<&str>) -> Option<StoredCandidat
         ext,
         id: video.id.clone(),
         info_json: info_dir.map(|dir| format!("{dir}/{}.info.json", video.id)),
+        player_clients: player_clients.to_string(),
     }
     .encode()
     .ok()?;

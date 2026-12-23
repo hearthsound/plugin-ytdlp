@@ -43,17 +43,26 @@ pub struct Config {
     pub search_prefix: SearchPrefix,
     /// How long one download may run, in seconds.
     pub download_timeout_secs: u32,
-    /// The YouTube player clients yt-dlp extracts with, comma-separated; empty
-    /// leaves the choice to yt-dlp.
+    /// The YouTube player clients fast-start and prewarm searches extract
+    /// with, comma-separated; empty leaves the choice to yt-dlp.
     pub player_clients: String,
+    /// The YouTube player clients quality (background) searches extract
+    /// with, comma-separated; empty leaves the choice to yt-dlp.
+    pub quality_player_clients: String,
 }
 
-/// The YouTube player client searches and first downloads extract with.
+/// The default player clients for fast-start and prewarm searches.
 ///
 /// YouTube serves `ios_producer` without pre-roll ads, so its stream URLs are
 /// usable at once: yt-dlp's default clients carry an ad and the site refuses
 /// their URLs until the ad would have finished, four to twenty seconds later.
+/// It offers only AAC, though, so quality searches use
+/// [`DEFAULT_QUALITY_PLAYER_CLIENTS`] instead.
 pub const DEFAULT_PLAYER_CLIENTS: &str = "ios_producer";
+
+/// The default quality-search player clients: empty, so yt-dlp picks its own
+/// clients, which offer Opus audio that the server rates above AAC.
+pub const DEFAULT_QUALITY_PLAYER_CLIENTS: &str = "";
 
 impl Default for Config {
     fn default() -> Config {
@@ -62,8 +71,16 @@ impl Default for Config {
             search_prefix: SearchPrefix::YtSearch,
             download_timeout_secs: 900,
             player_clients: DEFAULT_PLAYER_CLIENTS.to_string(),
+            quality_player_clients: DEFAULT_QUALITY_PLAYER_CLIENTS.to_string(),
         }
     }
+}
+
+/// Returns whether a player client list is comma-separated client names or empty.
+fn valid_player_clients(clients: &str) -> bool {
+    clients
+        .chars()
+        .all(|character| character.is_ascii_lowercase() || character == '_' || character == ',')
 }
 
 impl Config {
@@ -120,14 +137,16 @@ impl Config {
                 self.download_timeout_secs
             ));
         }
-        if !self
-            .player_clients
-            .chars()
-            .all(|character| character.is_ascii_lowercase() || character == '_' || character == ',')
-        {
+        if !valid_player_clients(&self.player_clients) {
             errors.push(format!(
                 "playerClients must be comma-separated client names such as ios_producer, got `{}`",
                 self.player_clients
+            ));
+        }
+        if !valid_player_clients(&self.quality_player_clients) {
+            errors.push(format!(
+                "qualityPlayerClients must be comma-separated client names such as ios_producer, got `{}`",
+                self.quality_player_clients
             ));
         }
         errors
@@ -196,6 +215,24 @@ mod tests {
             ..Config::default()
         };
         assert!(listed.errors().is_empty());
+    }
+
+    #[test]
+    fn rejects_quality_player_clients_that_are_not_client_names() {
+        let config = Config {
+            quality_player_clients: "default;rm".to_string(),
+            ..Config::default()
+        };
+        let errors = config.errors();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("qualityPlayerClients"));
+
+        let listed = Config {
+            quality_player_clients: "default,web_safari".to_string(),
+            ..Config::default()
+        };
+        assert!(listed.errors().is_empty());
+        assert_eq!(Config::default().quality_player_clients, "");
     }
 
     #[test]

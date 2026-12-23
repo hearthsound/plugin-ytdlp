@@ -57,6 +57,28 @@ pub fn search_target(config: &Config, artist: Option<&str>, title: &str) -> Stri
     )
 }
 
+/// Picks the YouTube player clients a search extracts with.
+///
+/// # Parameters
+///
+/// - `query_formats`: the search query's preferred formats; empty means any
+///   playable copy will do (a fast-start or prewarm search), non-empty means a
+///   quality search.
+/// - `config`: the instance configuration.
+///
+/// # Returns
+///
+/// `config.player_clients` for a query without preferred formats, and
+/// `config.quality_player_clients` otherwise. An empty string leaves the
+/// choice of clients to yt-dlp.
+pub fn player_clients_for<'a>(query_formats: &[String], config: &'a Config) -> &'a str {
+    if query_formats.is_empty() {
+        &config.player_clients
+    } else {
+        &config.quality_player_clients
+    }
+}
+
 /// Returns the yt-dlp prefix for a configured search site.
 fn prefix(search: SearchPrefix) -> &'static str {
     search.as_str()
@@ -272,6 +294,64 @@ mod tests {
     }
 
     #[test]
+    fn picks_player_clients_by_search_kind() {
+        let config = Config {
+            player_clients: "ios_producer".to_string(),
+            quality_player_clients: String::new(),
+            ..Config::default()
+        };
+        assert_eq!(player_clients_for(&[], &config), "ios_producer");
+        assert_eq!(player_clients_for(&["flac".to_string()], &config), "");
+        let quality = Config {
+            quality_player_clients: "default,web_safari".to_string(),
+            ..Config::default()
+        };
+        assert_eq!(
+            player_clients_for(&["flac".to_string()], &quality),
+            "default,web_safari"
+        );
+
+        let fast = Config::default();
+        let target = search_target(&fast, Some("Radiohead"), "Creep");
+        let fast_args = search_arguments(&target, "info-7", player_clients_for(&[], &fast));
+        assert!(fast_args.contains(&"youtube:player_client=ios_producer".to_string()));
+        let quality_args = search_arguments(
+            &target,
+            "info-7",
+            player_clients_for(&["flac".to_string()], &fast),
+        );
+        assert!(!quality_args.contains(&"--extractor-args".to_string()));
+    }
+
+    #[test]
+    fn a_download_uses_the_clients_its_search_used() {
+        let token = DownloadToken {
+            url: "https://www.youtube.com/watch?v=abc123".to_string(),
+            format_id: "251".to_string(),
+            ext: "webm".to_string(),
+            id: "abc123".to_string(),
+            info_json: None,
+            player_clients: "default,web_safari".to_string(),
+        };
+        let arguments = download_arguments(
+            "3f1c2a",
+            &token,
+            Attempt::First {
+                reuse_info: false,
+                player_clients: &token.player_clients,
+            },
+        );
+        assert_eq!(
+            &arguments[arguments.len() - 3..],
+            [
+                "--extractor-args",
+                "youtube:player_client=default,web_safari",
+                "https://www.youtube.com/watch?v=abc123",
+            ]
+        );
+    }
+
+    #[test]
     fn builds_a_download() {
         let token = DownloadToken {
             url: "https://www.youtube.com/watch?v=abc123".to_string(),
@@ -279,6 +359,7 @@ mod tests {
             ext: "webm".to_string(),
             id: "abc123".to_string(),
             info_json: None,
+            player_clients: "ios_producer".to_string(),
         };
         assert_eq!(
             download_arguments(
@@ -322,6 +403,7 @@ mod tests {
             ext: "webm".to_string(),
             id: "abc123".to_string(),
             info_json: Some("info-7/abc123.info.json".to_string()),
+            player_clients: "ios_producer".to_string(),
         };
         let reused = download_arguments(
             "3f1c2a",
@@ -357,6 +439,7 @@ mod tests {
             ext: "m4a".to_string(),
             id: "abc123".to_string(),
             info_json: Some("info-7/abc123.info.json".to_string()),
+            player_clients: "ios_producer".to_string(),
         };
         let fallback = download_arguments("3f1c2a", &token, Attempt::Fallback);
         assert_eq!(fallback.last(), Some(&token.url));

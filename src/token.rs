@@ -28,6 +28,19 @@ pub struct DownloadToken {
     /// most of the time before the first byte arrives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub info_json: Option<String>,
+    /// The YouTube player clients the search that found this candidate
+    /// extracted with, comma-separated; empty leaves the choice to yt-dlp. A
+    /// download extracts the page with the same clients when it does not load
+    /// the info JSON, so the format id the search chose exists there. A token
+    /// written by 0.4.0 lacks this field and decodes with `ios_producer`, its
+    /// player clients.
+    #[serde(default = "default_player_clients")]
+    pub player_clients: String,
+}
+
+/// Returns the player clients a token written before 0.4.1 used.
+fn default_player_clients() -> String {
+    crate::config::DEFAULT_PLAYER_CLIENTS.to_string()
 }
 
 impl DownloadToken {
@@ -81,7 +94,16 @@ mod tests {
             ext: "webm".to_string(),
             id: "abc123".to_string(),
             info_json: Some("info-1/abc123.info.json".to_string()),
+            player_clients: "ios_producer".to_string(),
         }
+    }
+
+    #[test]
+    fn a_token_from_before_0_4_1_defaults_to_ios_producer() {
+        let json = r#"{"url":"https://www.youtube.com/watch?v=abc123","formatId":"251","ext":"webm","id":"abc123"}"#;
+        let decoded = DownloadToken::decode(&URL_SAFE_NO_PAD.encode(json)).expect("decodes");
+        assert_eq!(decoded.player_clients, "ios_producer");
+        assert_eq!(decoded.info_json, None);
     }
 
     #[test]

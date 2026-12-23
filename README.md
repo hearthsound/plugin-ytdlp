@@ -57,7 +57,7 @@ Then validate the manifest and the component:
 hsplugin check
 ```
 
-It prints `ok: app.hearthsound.ytdlp 0.3.0 (provides acquisition)` on success.
+It prints `ok: app.hearthsound.ytdlp 0.4.1 (provides acquisition)` on success.
 
 Finally, build the archive you install on a server:
 
@@ -65,7 +65,7 @@ Finally, build the archive you install on a server:
 hsplugin pack --out-dir dist
 ```
 
-`dist/app.hearthsound.ytdlp-0.3.0.hsplugin` contains the manifest and the
+`dist/app.hearthsound.ytdlp-0.4.1.hsplugin` contains the manifest and the
 component.
 
 ## Tests
@@ -85,7 +85,8 @@ cargo test
 | `searchCount` | `5` | How many search results one query asks yt-dlp for, 1 to 10. |
 | `searchPrefix` | `ytsearch` | The yt-dlp search prefix: `ytsearch` for YouTube, `scsearch` for SoundCloud. |
 | `downloadTimeoutSecs` | `900` | How long one download may run before the host kills yt-dlp, 60 to 3600. |
-| `playerClients` | `ios_producer` | Comma-separated YouTube player clients yt-dlp asks first (`youtube:player_client=...`); empty leaves the choice to yt-dlp. The default gets audio without waiting out pre-roll ads. |
+| `playerClients` | `ios_producer` | Comma-separated YouTube player clients yt-dlp asks first (`youtube:player_client=...`) for queries without preferred formats: fast-start and prewarm searches. Empty leaves the choice to yt-dlp. The default gets audio without waiting out pre-roll ads. |
+| `qualityPlayerClients` | empty | Comma-separated YouTube player clients yt-dlp extracts with for quality (background) searches, which send preferred formats. Empty, the default, uses yt-dlp's own clients: they offer Opus audio that the server rates above the AAC `ios_producer` offers, so lossless-preferred and compact profiles can use YouTube copies. |
 
 The instance requests no host-side rate limit: a search is one process and a
 download is one process, and the server already bounds how many acquisitions
@@ -94,7 +95,13 @@ run at once.
 ## Notes
 
 - A search runs
-  `yt-dlp --ignore-config --no-warnings --no-playlist --skip-download --no-simulate --write-info-json -f bestaudio/best -S abr --extractor-args youtube:player_client=<playerClients> --print <template>`
+  `yt-dlp --ignore-config --no-warnings --no-playlist --skip-download --no-simulate --write-info-json -f bestaudio/best -S abr --extractor-args youtube:player_client=<clients> --print <template>`
+  where `<clients>` is `playerClients` for a query with no preferred
+  formats (fast starts and prewarms) and `qualityPlayerClients` for a query
+  with preferred formats (quality searches); when the chosen list is empty
+  the `--extractor-args` pair is left out and yt-dlp picks its own clients.
+  With Hearthsound 0.3.1 every search sends preferred formats, so fast starts
+  use `qualityPlayerClients` until the server is 0.3.2.
   with `<prefix><count>:<artist> <title>` as the search text, where `<artist>`
   is the track's primary artist. The template projects the fields a candidate
   needs into one compact JSON object per result: `id`, `title`,
@@ -127,15 +134,19 @@ run at once.
   uploader id and then to the extractor alone, so every result from one
   channel shares a key.
 - A candidate token is URL-safe base64 without padding over a small JSON
-  object holding the page URL, the format id, the container extension and the
-  video id. The token carries everything a download needs, so it survives the
-  server recycling a plugin instance; there is no server-side state a token
-  points at.
+  object holding the page URL, the format id, the container extension, the
+  video id and the player clients the search extracted with. The token carries
+  everything a download needs, so a download extracts the page with the same
+  clients as the search that chose its format, and it survives the server
+  recycling a plugin instance; there is no server-side state a token points
+  at. A token written by 0.4.0 without the clients decodes with `ios_producer`.
 - The search writes each result's video details (its info JSON) into the
   staging directory, and the token names that file. A download loads it
-  instead of extracting the page again, so it starts within about a second. A
-  first attempt that fails before writing anything restarts once from the page
-  with yt-dlp's own player clients and `-f <format id>/bestaudio/best`.
+  instead of extracting the page again, so it starts within about a second.
+  When the info JSON is not available it extracts the page with the token's
+  player clients. A first attempt that fails before writing anything restarts
+  once from the page with yt-dlp's own player clients and
+  `-f <format id>/bestaudio/best`.
 - A download runs
   `yt-dlp --ignore-config --no-playlist --no-part -f <format id> -x --audio-format best --embed-metadata --newline --no-quiet --progress-template "download:download:%(progress.downloaded_bytes)s/%(progress.total_bytes)s" -o "<key>/%(id)s.%(ext)s" --print after_move:filepath <page URL>`.
   `--audio-format best` keeps the chosen audio codec, so the file is not

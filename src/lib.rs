@@ -79,6 +79,11 @@ struct SearchRecord {
     /// into; empty for a record an older version stored.
     #[serde(default)]
     info_dir: String,
+    /// The YouTube player clients the search extracted with, comma-separated;
+    /// empty leaves the choice to yt-dlp. Stored so every candidate's token
+    /// carries the clients its download must extract with.
+    #[serde(default = "default_search_player_clients")]
+    player_clients: String,
     /// The candidates parsed from the complete lines read so far.
     candidates: Vec<search::StoredCandidate>,
     /// The bytes of the last, incomplete output line.
@@ -250,6 +255,11 @@ impl StoredDone {
     }
 }
 
+/// Returns the player clients a search record written before 0.4.1 used.
+fn default_search_player_clients() -> String {
+    crate::config::DEFAULT_PLAYER_CLIENTS.to_string()
+}
+
 /// Returns the key a search's record is stored under.
 fn search_key(token: &str) -> String {
     format!("search:{token}")
@@ -304,10 +314,11 @@ fn read_stderr(handle: ProcessHandle) -> Vec<u8> {
 
 impl SearchRecord {
     /// Builds the record of a just-started search.
-    fn new(handle: ProcessHandle, info_dir: String) -> SearchRecord {
+    fn new(handle: ProcessHandle, info_dir: String, player_clients: String) -> SearchRecord {
         SearchRecord {
             handle,
             info_dir,
+            player_clients,
             candidates: Vec::new(),
             pending: Vec::new(),
             discard_line: false,
@@ -350,7 +361,7 @@ fn absorb_search(record: &mut SearchRecord, chunk: &[u8]) {
         if !line.trim().is_empty() {
             record.stdout_tail = clip(line.trim());
         }
-        match search::parse_line_in(&line, record.info_dir().as_deref()) {
+        match search::parse_line_in(&line, record.info_dir().as_deref(), &record.player_clients) {
             Ok(Some(candidate)) => record.candidates.push(candidate),
             Ok(None) => {}
             Err(detail) => record.remember_unparsable(detail),
@@ -380,7 +391,11 @@ fn finish_search(record: &mut SearchRecord) -> Result<Vec<Candidate>, String> {
     if !record.discard_line && !record.pending.is_empty() {
         let pending = std::mem::take(&mut record.pending);
         let info_dir = record.info_dir();
-        match search::parse_line_in(&String::from_utf8_lossy(&pending), info_dir.as_deref()) {
+        match search::parse_line_in(
+            &String::from_utf8_lossy(&pending),
+            info_dir.as_deref(),
+            &record.player_clients,
+        ) {
             Ok(Some(candidate)) => record.candidates.push(candidate),
             Ok(None) => {}
             Err(detail) => record.remember_unparsable(detail),
@@ -455,12 +470,14 @@ impl acquisition::Guest for YtDlpAcquisition {
         let artist = wanted.artists.first().map(String::as_str);
         let target = args::search_target(&config, artist, &wanted.title);
         let info_dir = format!("info-{}", Uuid::new_v4().simple());
+        let player_clients =
+            args::player_clients_for(&query.preferred_formats, &config).to_string();
         let handle = spawn(
-            args::search_arguments(&target, &info_dir, &config.player_clients),
+            args::search_arguments(&target, &info_dir, &player_clients),
             args::SEARCH_TIMEOUT_MS,
         )?;
         let token = Uuid::new_v4().to_string();
-        let record = SearchRecord::new(handle, info_dir);
+        let record = SearchRecord::new(handle, info_dir, player_clients);
         kv::set_json(&search_key(&token), &record, Some(SEARCH_TTL_MS))?;
         hearthsound_plugin::debug!("started a search for `{target}` as {token}");
         Ok(token)
@@ -542,7 +559,7 @@ impl acquisition::Guest for YtDlpAcquisition {
                 &candidate,
                 args::Attempt::First {
                     reuse_info,
-                    player_clients: &config.player_clients,
+                    player_clients: &candidate.player_clients,
                 },
             ),
             config.download_timeout_ms(),
@@ -729,6 +746,7 @@ mod tests {
             ext: "webm".to_string(),
             id: "abc123".to_string(),
             info_json: None,
+            player_clients: "ios_producer".to_string(),
         }
     }
 
@@ -768,7 +786,7 @@ mod tests {
     fn keeps_an_unfinished_line_between_reads() {
         let line = SEARCH.lines().next().expect("a fixture line");
         let split = line.len() / 2;
-        let mut record = SearchRecord::new(0, String::new());
+        let mut record = SearchRecord::new(0, String::new(), String::new());
         absorb_search(&mut record, &line.as_bytes()[..split]);
         assert!(record.candidates.is_empty());
         assert!(!record.pending.is_empty());
@@ -784,7 +802,7 @@ mod tests {
 
     #[test]
     fn a_search_candidate_names_its_info_json() {
-        let mut record = SearchRecord::new(0, "info-7".to_string());
+        let mut record = SearchRecord::new(0, "info-7".to_string(), String::new());
         absorb(&mut record, SEARCH);
         let candidates = finish_search(&mut record).expect("search completes");
         let first = candidates.first().expect("a candidate");
@@ -793,6 +811,17 @@ mod tests {
             token.info_json,
             Some(format!("info-7/{}.info.json", token.id))
         );
+    }
+
+    #[test]
+    fn a_candidate_carries_the_clients_its_search_used() {
+        let mut record =
+            SearchRecord::new(0, "info-7".to_string(), "default,web_safari".to_string());
+        absorb(&mut record, SEARCH);
+        let candidates = finish_search(&mut record).expect("search completes");
+        let first = candidates.first().expect("a candidate");
+        let token = DownloadToken::decode(&first.token).expect("the token decodes");
+        assert_eq!(token.player_clients, "default,web_safari");
     }
 
     #[test]
@@ -808,7 +837,7 @@ mod tests {
         }
         assert!(dump.len() > 1024 * 1024, "dump is {} bytes", dump.len());
 
-        let mut record = SearchRecord::new(0, String::new());
+        let mut record = SearchRecord::new(0, String::new(), String::new());
         absorb(&mut record, &dump);
         assert_eq!(record.candidates.len(), 50);
         let stored = serde_json::to_vec(&record).expect("the record serializes");
@@ -825,7 +854,7 @@ mod tests {
 
     #[test]
     fn reports_an_unparsable_search_line() {
-        let mut record = SearchRecord::new(0, String::new());
+        let mut record = SearchRecord::new(0, String::new(), String::new());
         absorb(&mut record, "WARNING: something went wrong\n");
         let detail = finish_search(&mut record).expect_err("the line is not a result");
         assert!(detail.contains("WARNING: something went wrong"));
@@ -833,7 +862,7 @@ mod tests {
 
     #[test]
     fn drops_a_line_beyond_the_pending_cap() {
-        let mut record = SearchRecord::new(0, String::new());
+        let mut record = SearchRecord::new(0, String::new(), String::new());
         absorb_search(&mut record, &vec![b'x'; MAX_PENDING_BYTES + 1]);
         assert!(record.pending.is_empty());
         assert!(record.discard_line);
