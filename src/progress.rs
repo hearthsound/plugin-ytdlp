@@ -75,6 +75,7 @@ pub fn parse_progress(line: &str) -> Option<Progress> {
         bytes,
         total_bytes,
         speed_bps: None,
+        progressive_file: None,
     })
 }
 

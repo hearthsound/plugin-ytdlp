@@ -109,6 +109,7 @@ pub fn download_arguments(key: &str, token: &DownloadToken) -> Vec<String> {
     [
         "--ignore-config".to_string(),
         "--no-playlist".to_string(),
+        "--no-part".to_string(),
         "-f".to_string(),
         token.format_id.clone(),
         "-x".to_string(),
@@ -199,6 +200,7 @@ mod tests {
             [
                 "--ignore-config",
                 "--no-playlist",
+                "--no-part",
                 "-f",
                 "251",
                 "-x",

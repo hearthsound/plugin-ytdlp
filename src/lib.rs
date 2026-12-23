@@ -41,6 +41,7 @@ use hearthsound_plugin::process_acquisition_provider::exports::hearthsound::plug
 use hearthsound_plugin::types::ProviderError;
 
 use crate::config::Config;
+use crate::token::DownloadToken;
 
 /// The manifest tool name every call passes to `host-process`.
 const TOOL: &str = "yt-dlp";
@@ -98,12 +99,48 @@ struct StoredProgress {
 
 impl StoredProgress {
     /// Renders the stored counters as the interface's progress record.
-    fn to_wit(self) -> Progress {
+    fn to_wit(self, progressive_file: Option<OutputFile>) -> Progress {
         Progress {
             bytes: self.bytes,
             total_bytes: self.total_bytes,
             speed_bps: None,
+            progressive_file,
         }
+    }
+}
+
+/// Returns the staging-relative path of the file a download is writing.
+///
+/// # Parameters
+///
+/// - `key`: the download's output folder under staging.
+/// - `token`: the candidate being downloaded, whose video id and extension name
+///   the file.
+///
+/// # Returns
+///
+/// `<key>/<id>.<ext>`, the path yt-dlp's output template writes.
+fn progressive_path(key: &str, token: &DownloadToken) -> String {
+    format!("{key}/{}.{}", token.id, token.ext)
+}
+
+/// Returns the progressive output file while it is being written.
+///
+/// # Parameters
+///
+/// - `path`: the staging-relative progressive file path.
+///
+/// # Returns
+///
+/// The output file when it exists as a non-directory with bytes in it.
+fn progressive_output(path: &str) -> Option<OutputFile> {
+    match files::stat(STAGING_ROOT, path) {
+        Some(stat) if !stat.is_dir && stat.size > 0 => Some(OutputFile {
+            root: STAGING_ROOT.to_string(),
+            path: path.to_string(),
+            track_index: None,
+        }),
+        _ => None,
     }
 }
 
@@ -115,6 +152,8 @@ struct DownloadRecord {
     handle: ProcessHandle,
     /// The key the download's files land under, relative to staging.
     key: String,
+    /// The staging-relative file yt-dlp is writing.
+    progressive: String,
     /// The bytes of the last, incomplete output line.
     pending: Vec<u8>,
     /// Whether the rest of a dropped line is still to be skipped.
@@ -135,10 +174,16 @@ struct DownloadRecord {
 
 impl DownloadRecord {
     /// Builds the record of a just-started download.
-    fn new(handle: ProcessHandle, key: String, timeout_secs: u32) -> DownloadRecord {
+    fn new(
+        handle: ProcessHandle,
+        key: String,
+        progressive: String,
+        timeout_secs: u32,
+    ) -> DownloadRecord {
         DownloadRecord {
             handle,
             key,
+            progressive,
             pending: Vec::new(),
             discard_line: false,
             progress: StoredProgress::default(),
@@ -154,7 +199,10 @@ impl DownloadRecord {
     fn state(&self) -> DownloadState {
         match &self.done {
             Some(done) => done.to_wit(),
-            None => DownloadState::Running(self.progress.to_wit()),
+            None => {
+                let progressive = progressive_output(&self.progressive);
+                DownloadState::Running(self.progress.to_wit(progressive))
+            }
         }
     }
 }
@@ -364,7 +412,7 @@ impl acquisition::Guest for YtDlpAcquisition {
     fn get_capabilities() -> Capabilities {
         Capabilities {
             granularities: vec![Granularity::Track],
-            progressive: false,
+            progressive: true,
         }
     }
 
@@ -457,7 +505,8 @@ impl acquisition::Guest for YtDlpAcquisition {
             config.download_timeout_ms(),
         )?;
         let token = Uuid::new_v4().to_string();
-        let record = DownloadRecord::new(handle, key, config.download_timeout_secs);
+        let progressive = progressive_path(&key, &candidate);
+        let record = DownloadRecord::new(handle, key, progressive, config.download_timeout_secs);
         kv::set_json(&download_key(&token), &record, Some(DOWNLOAD_TTL_MS))?;
         hearthsound_plugin::debug!("started a download of {} as {token}", candidate.url);
         Ok(token)
@@ -591,6 +640,17 @@ mod tests {
     }
 
     #[test]
+    fn builds_the_progressive_path() {
+        let token = DownloadToken {
+            url: "https://www.youtube.com/watch?v=abc123".to_string(),
+            format_id: "251".to_string(),
+            ext: "webm".to_string(),
+            id: "abc123".to_string(),
+        };
+        assert_eq!(progressive_path("3f1c2a", &token), "3f1c2a/abc123.webm");
+    }
+
+    #[test]
     fn keeps_process_error_details() {
         match process_error(ProcessError::Denied("too many processes".to_string())) {
             ProviderError::Unavailable(detail) => assert_eq!(detail, "too many processes"),
@@ -681,7 +741,7 @@ mod tests {
 
     #[test]
     fn reads_a_real_download_report() {
-        let mut record = DownloadRecord::new(0, "key".to_string(), 900);
+        let mut record = DownloadRecord::new(0, "key".to_string(), "key/abc.webm".to_string(), 900);
         absorb_download(&mut record, DOWNLOAD.as_bytes());
         assert!(record.pending.is_empty());
         assert_eq!(record.progress.bytes, 4_628_757);
@@ -699,7 +759,7 @@ mod tests {
 
     #[test]
     fn a_download_record_stays_small() {
-        let mut record = DownloadRecord::new(0, "key".to_string(), 900);
+        let mut record = DownloadRecord::new(0, "key".to_string(), "key/abc.webm".to_string(), 900);
         absorb_download(&mut record, &vec![b'y'; MAX_PENDING_BYTES * 2]);
         absorb_download(&mut record, b"\ndownload:5/10\n");
         let stored = serde_json::to_vec(&record).expect("the record serializes");

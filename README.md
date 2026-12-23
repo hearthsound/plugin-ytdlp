@@ -48,7 +48,7 @@ The component lands at
 Install the plugin CLI from the SDK repository:
 
 ```console
-cargo install --locked --git https://github.com/hearthsound/plugin-sdk --tag v0.3.0 hearthsound-plugin-cli
+cargo install --locked --git https://github.com/hearthsound/plugin-sdk --tag v0.6.0 hearthsound-plugin-cli
 ```
 
 Then validate the manifest and the component:
@@ -57,7 +57,7 @@ Then validate the manifest and the component:
 hsplugin check
 ```
 
-It prints `ok: app.hearthsound.ytdlp 0.1.2 (provides acquisition)` on success.
+It prints `ok: app.hearthsound.ytdlp 0.3.0 (provides acquisition)` on success.
 
 Finally, build the archive you install on a server:
 
@@ -65,7 +65,7 @@ Finally, build the archive you install on a server:
 hsplugin pack --out-dir dist
 ```
 
-`dist/app.hearthsound.ytdlp-0.1.2.hsplugin` contains the manifest and the
+`dist/app.hearthsound.ytdlp-0.3.0.hsplugin` contains the manifest and the
 component.
 
 ## Tests
@@ -129,12 +129,15 @@ run at once.
   server recycling a plugin instance; there is no server-side state a token
   points at.
 - A download runs
-  `yt-dlp --ignore-config --no-playlist -f <format id> -x --audio-format best --embed-metadata --newline --no-quiet --progress-template "download:download:%(progress.downloaded_bytes)s/%(progress.total_bytes)s" -o "<key>/%(id)s.%(ext)s" --print after_move:filepath <page URL>`.
+  `yt-dlp --ignore-config --no-playlist --no-part -f <format id> -x --audio-format best --embed-metadata --newline --no-quiet --progress-template "download:download:%(progress.downloaded_bytes)s/%(progress.total_bytes)s" -o "<key>/%(id)s.%(ext)s" --print after_move:filepath <page URL>`.
   `--audio-format best` keeps the chosen audio codec, so the file is not
   re-encoded, and `--embed-metadata` writes the site's tags. The template
   repeats the `download:` prefix because yt-dlp consumes the first one as the
   progress type, and `--no-quiet` restores progress, which `--print` would
-  otherwise suppress.
+  otherwise suppress. `--no-part` writes the final extension from the start,
+  so the running download reports `<key>/<id>.<ext>` as its progressive file
+  once it exists; the server can begin playing it before the download
+  finishes.
 - Progress comes from the `download:<downloaded>/<total>` lines; a `NA` total
   leaves the total unknown. A read can split a line, so the download keeps the
   unfinished line's bytes between polls.
