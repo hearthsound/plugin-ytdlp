@@ -85,6 +85,7 @@ cargo test
 | `searchCount` | `5` | How many search results one query asks yt-dlp for, 1 to 10. |
 | `searchPrefix` | `ytsearch` | The yt-dlp search prefix: `ytsearch` for YouTube, `scsearch` for SoundCloud. |
 | `downloadTimeoutSecs` | `900` | How long one download may run before the host kills yt-dlp, 60 to 3600. |
+| `playerClients` | `ios_producer` | Comma-separated YouTube player clients yt-dlp asks first (`youtube:player_client=...`); empty leaves the choice to yt-dlp. The default gets audio without waiting out pre-roll ads. |
 
 The instance requests no host-side rate limit: a search is one process and a
 download is one process, and the server already bounds how many acquisitions
@@ -93,7 +94,7 @@ run at once.
 ## Notes
 
 - A search runs
-  `yt-dlp --ignore-config --no-warnings --no-playlist --skip-download -f bestaudio/best -S abr --print <template>`
+  `yt-dlp --ignore-config --no-warnings --no-playlist --skip-download --no-simulate --write-info-json -f bestaudio/best -S abr --extractor-args youtube:player_client=<playerClients> --print <template>`
   with `<prefix><count>:<artist> <title>` as the search text, where `<artist>`
   is the track's primary artist. The template projects the fields a candidate
   needs into one compact JSON object per result: `id`, `title`,
@@ -107,9 +108,11 @@ run at once.
   usable when a site offers only muxed formats. The plugin skips a result
   whose selected format is not audio-only or that has no page URL.
 - A candidate's file name is the video title plus the format's extension. When
-  the title does not already name the channel, the uploader is prefixed as
-  `<uploader> - <title>`, and a YouTube `Artist - Topic` channel contributes
-  only the artist, so the server derives an artist and a title from the name.
+  the title neither names the channel nor already reads `Artist - Title` (with a
+  hyphen, en dash, em dash or vertical bar between spaces), the uploader is
+  prefixed as `<uploader> - <title>`, and a YouTube `Artist - Topic` channel
+  always contributes its artist, so the server derives an artist and a title
+  from the name.
   The name has path separators and control characters replaced, whitespace
   collapsed and its stem capped at 120 characters. The candidate's `path` is
   empty, which is what makes the server read the name; the page URL and the
@@ -128,6 +131,11 @@ run at once.
   video id. The token carries everything a download needs, so it survives the
   server recycling a plugin instance; there is no server-side state a token
   points at.
+- The search writes each result's video details (its info JSON) into the
+  staging directory, and the token names that file. A download loads it
+  instead of extracting the page again, so it starts within about a second. A
+  first attempt that fails before writing anything restarts once from the page
+  with yt-dlp's own player clients and `-f <format id>/bestaudio/best`.
 - A download runs
   `yt-dlp --ignore-config --no-playlist --no-part -f <format id> -x --audio-format best --embed-metadata --newline --no-quiet --progress-template "download:download:%(progress.downloaded_bytes)s/%(progress.total_bytes)s" -o "<key>/%(id)s.%(ext)s" --print after_move:filepath <page URL>`.
   `--audio-format best` keeps the chosen audio codec, so the file is not

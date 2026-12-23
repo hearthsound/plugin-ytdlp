@@ -43,7 +43,17 @@ pub struct Config {
     pub search_prefix: SearchPrefix,
     /// How long one download may run, in seconds.
     pub download_timeout_secs: u32,
+    /// The YouTube player clients yt-dlp extracts with, comma-separated; empty
+    /// leaves the choice to yt-dlp.
+    pub player_clients: String,
 }
+
+/// The YouTube player client searches and first downloads extract with.
+///
+/// YouTube serves `ios_producer` without pre-roll ads, so its stream URLs are
+/// usable at once: yt-dlp's default clients carry an ad and the site refuses
+/// their URLs until the ad would have finished, four to twenty seconds later.
+pub const DEFAULT_PLAYER_CLIENTS: &str = "ios_producer";
 
 impl Default for Config {
     fn default() -> Config {
@@ -51,6 +61,7 @@ impl Default for Config {
             search_count: 5,
             search_prefix: SearchPrefix::YtSearch,
             download_timeout_secs: 900,
+            player_clients: DEFAULT_PLAYER_CLIENTS.to_string(),
         }
     }
 }
@@ -109,6 +120,16 @@ impl Config {
                 self.download_timeout_secs
             ));
         }
+        if !self
+            .player_clients
+            .chars()
+            .all(|character| character.is_ascii_lowercase() || character == '_' || character == ',')
+        {
+            errors.push(format!(
+                "playerClients must be comma-separated client names such as ios_producer, got `{}`",
+                self.player_clients
+            ));
+        }
         errors
     }
 
@@ -158,6 +179,23 @@ mod tests {
         assert_eq!(errors.len(), 2);
         assert!(errors[0].contains("searchCount"));
         assert!(errors[1].contains("downloadTimeoutSecs"));
+    }
+
+    #[test]
+    fn rejects_player_clients_that_are_not_client_names() {
+        let config = Config {
+            player_clients: "ios_producer;rm".to_string(),
+            ..Config::default()
+        };
+        let errors = config.errors();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("playerClients"));
+
+        let listed = Config {
+            player_clients: "ios_producer,visionos".to_string(),
+            ..Config::default()
+        };
+        assert!(listed.errors().is_empty());
     }
 
     #[test]

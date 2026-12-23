@@ -23,6 +23,11 @@ pub struct DownloadToken {
     pub ext: String,
     /// The site's id for the video.
     pub id: String,
+    /// The staging-relative info JSON the search wrote for this result. A
+    /// download loads it instead of extracting the page again, which takes
+    /// most of the time before the first byte arrives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub info_json: Option<String>,
 }
 
 impl DownloadToken {
@@ -75,6 +80,7 @@ mod tests {
             format_id: "251".to_string(),
             ext: "webm".to_string(),
             id: "abc123".to_string(),
+            info_json: Some("info-1/abc123.info.json".to_string()),
         }
     }
 

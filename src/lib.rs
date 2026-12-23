@@ -75,6 +75,10 @@ struct YtDlpAcquisition;
 struct SearchRecord {
     /// The process running the search.
     handle: ProcessHandle,
+    /// The staging-relative folder the search writes each result's info JSON
+    /// into; empty for a record an older version stored.
+    #[serde(default)]
+    info_dir: String,
     /// The candidates parsed from the complete lines read so far.
     candidates: Vec<search::StoredCandidate>,
     /// The bytes of the last, incomplete output line.
@@ -154,6 +158,17 @@ struct DownloadRecord {
     key: String,
     /// The staging-relative file yt-dlp is writing.
     progressive: String,
+    /// The candidate being downloaded, kept so a first attempt that fails
+    /// before its first byte can start again from the page.
+    #[serde(default)]
+    candidate: Option<DownloadToken>,
+    /// Whether the running process loaded the search's info JSON.
+    #[serde(default)]
+    reused_info: bool,
+    /// Whether the download already started again with yt-dlp's default
+    /// clients, which it does at most once.
+    #[serde(default)]
+    fell_back: bool,
     /// The bytes of the last, incomplete output line.
     pending: Vec<u8>,
     /// Whether the rest of a dropped line is still to be skipped.
@@ -177,13 +192,17 @@ impl DownloadRecord {
     fn new(
         handle: ProcessHandle,
         key: String,
-        progressive: String,
+        candidate: DownloadToken,
+        reused_info: bool,
         timeout_secs: u32,
     ) -> DownloadRecord {
         DownloadRecord {
             handle,
+            progressive: progressive_path(&key, &candidate),
             key,
-            progressive,
+            candidate: Some(candidate),
+            reused_info,
+            fell_back: false,
             pending: Vec::new(),
             discard_line: false,
             progress: StoredProgress::default(),
@@ -285,15 +304,21 @@ fn read_stderr(handle: ProcessHandle) -> Vec<u8> {
 
 impl SearchRecord {
     /// Builds the record of a just-started search.
-    fn new(handle: ProcessHandle) -> SearchRecord {
+    fn new(handle: ProcessHandle, info_dir: String) -> SearchRecord {
         SearchRecord {
             handle,
+            info_dir,
             candidates: Vec::new(),
             pending: Vec::new(),
             discard_line: false,
             stdout_tail: String::new(),
             unparsable: None,
         }
+    }
+
+    /// Returns the folder this search writes info JSON into, if it writes any.
+    fn info_dir(&self) -> Option<String> {
+        (!self.info_dir.is_empty()).then(|| self.info_dir.clone())
     }
 
     /// Keeps the detail of the first output line that was not a result.
@@ -325,7 +350,7 @@ fn absorb_search(record: &mut SearchRecord, chunk: &[u8]) {
         if !line.trim().is_empty() {
             record.stdout_tail = clip(line.trim());
         }
-        match search::parse_line(&line) {
+        match search::parse_line_in(&line, record.info_dir().as_deref()) {
             Ok(Some(candidate)) => record.candidates.push(candidate),
             Ok(None) => {}
             Err(detail) => record.remember_unparsable(detail),
@@ -354,7 +379,8 @@ fn absorb_search(record: &mut SearchRecord, chunk: &[u8]) {
 fn finish_search(record: &mut SearchRecord) -> Result<Vec<Candidate>, String> {
     if !record.discard_line && !record.pending.is_empty() {
         let pending = std::mem::take(&mut record.pending);
-        match search::parse_line(&String::from_utf8_lossy(&pending)) {
+        let info_dir = record.info_dir();
+        match search::parse_line_in(&String::from_utf8_lossy(&pending), info_dir.as_deref()) {
             Ok(Some(candidate)) => record.candidates.push(candidate),
             Ok(None) => {}
             Err(detail) => record.remember_unparsable(detail),
@@ -428,9 +454,13 @@ impl acquisition::Guest for YtDlpAcquisition {
         })?;
         let artist = wanted.artists.first().map(String::as_str);
         let target = args::search_target(&config, artist, &wanted.title);
-        let handle = spawn(args::search_arguments(&target), args::SEARCH_TIMEOUT_MS)?;
+        let info_dir = format!("info-{}", Uuid::new_v4().simple());
+        let handle = spawn(
+            args::search_arguments(&target, &info_dir, &config.player_clients),
+            args::SEARCH_TIMEOUT_MS,
+        )?;
         let token = Uuid::new_v4().to_string();
-        let record = SearchRecord::new(handle);
+        let record = SearchRecord::new(handle, info_dir);
         kv::set_json(&search_key(&token), &record, Some(SEARCH_TTL_MS))?;
         hearthsound_plugin::debug!("started a search for `{target}` as {token}");
         Ok(token)
@@ -500,15 +530,36 @@ impl acquisition::Guest for YtDlpAcquisition {
         let candidate = token::DownloadToken::decode(&candidate_token)?;
         let config = Config::load()?;
         let key = Uuid::new_v4().simple().to_string();
+        // The search's extraction is reused when its info JSON is still in
+        // staging: the download then starts in a fraction of a second instead
+        // of extracting the page again.
+        let reuse_info = candidate.info_json.as_deref().is_some_and(|path| {
+            files::stat(STAGING_ROOT, path).is_some_and(|stat| !stat.is_dir && stat.size > 0)
+        });
         let handle = spawn(
-            args::download_arguments(&key, &candidate),
+            args::download_arguments(
+                &key,
+                &candidate,
+                args::Attempt::First {
+                    reuse_info,
+                    player_clients: &config.player_clients,
+                },
+            ),
             config.download_timeout_ms(),
         )?;
         let token = Uuid::new_v4().to_string();
-        let progressive = progressive_path(&key, &candidate);
-        let record = DownloadRecord::new(handle, key, progressive, config.download_timeout_secs);
+        let url = candidate.url.clone();
+        let record = DownloadRecord::new(
+            handle,
+            key,
+            candidate,
+            reuse_info,
+            config.download_timeout_secs,
+        );
         kv::set_json(&download_key(&token), &record, Some(DOWNLOAD_TTL_MS))?;
-        hearthsound_plugin::debug!("started a download of {} as {token}", candidate.url);
+        hearthsound_plugin::debug!(
+            "started a download of {url} as {token} (reusing the search's extraction: {reuse_info})"
+        );
         Ok(token)
     }
 
@@ -527,6 +578,37 @@ impl acquisition::Guest for YtDlpAcquisition {
             absorb_download(&mut record, &read_stdout(handle)?);
             let stderr = read_stderr(record.handle);
             record.stderr_tail = progress::append_stderr(&record.stderr_tail, &stderr);
+        }
+        // A first attempt that fails before its first byte starts once more
+        // from the page with yt-dlp's default clients: a stale info JSON (its
+        // stream URLs expire) or a client the site refuses for this video
+        // fails that way, and the defaults extract afresh with every client
+        // yt-dlp trusts, at the cost of the site's pre-playback wait.
+        if matches!(status, ProcessState::Exited(code) if code != 0)
+            && !record.fell_back
+            && record.progress.bytes == 0
+            && let Some(candidate) = record.candidate.clone()
+        {
+            hearthsound_plugin::info!(
+                "a download failed before its first byte; starting it again from {} with the default clients: {}",
+                candidate.url,
+                record.stderr_tail.trim()
+            );
+            process::kill(record.handle);
+            let config = Config::load()?;
+            record.handle = spawn(
+                args::download_arguments(&record.key, &candidate, args::Attempt::Fallback),
+                config.download_timeout_ms(),
+            )?;
+            record.reused_info = false;
+            record.fell_back = true;
+            record.pending.clear();
+            record.discard_line = false;
+            record.printed = None;
+            record.stdout_tail.clear();
+            record.stderr_tail.clear();
+            kv::set_json(&key, &record, Some(DOWNLOAD_TTL_MS))?;
+            return Ok(record.state());
         }
         let state = match status {
             ProcessState::Running => None,
@@ -639,15 +721,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn builds_the_progressive_path() {
-        let token = DownloadToken {
+    /// Builds the candidate the download tests use.
+    fn test_token() -> DownloadToken {
+        DownloadToken {
             url: "https://www.youtube.com/watch?v=abc123".to_string(),
             format_id: "251".to_string(),
             ext: "webm".to_string(),
             id: "abc123".to_string(),
-        };
-        assert_eq!(progressive_path("3f1c2a", &token), "3f1c2a/abc123.webm");
+            info_json: None,
+        }
+    }
+
+    #[test]
+    fn builds_the_progressive_path() {
+        assert_eq!(
+            progressive_path("3f1c2a", &test_token()),
+            "3f1c2a/abc123.webm"
+        );
     }
 
     #[test]
@@ -678,7 +768,7 @@ mod tests {
     fn keeps_an_unfinished_line_between_reads() {
         let line = SEARCH.lines().next().expect("a fixture line");
         let split = line.len() / 2;
-        let mut record = SearchRecord::new(0);
+        let mut record = SearchRecord::new(0, String::new());
         absorb_search(&mut record, &line.as_bytes()[..split]);
         assert!(record.candidates.is_empty());
         assert!(!record.pending.is_empty());
@@ -689,6 +779,19 @@ mod tests {
         assert_eq!(
             finish_search(&mut record).expect("search completes").len(),
             1
+        );
+    }
+
+    #[test]
+    fn a_search_candidate_names_its_info_json() {
+        let mut record = SearchRecord::new(0, "info-7".to_string());
+        absorb(&mut record, SEARCH);
+        let candidates = finish_search(&mut record).expect("search completes");
+        let first = candidates.first().expect("a candidate");
+        let token = DownloadToken::decode(&first.token).expect("the token decodes");
+        assert_eq!(
+            token.info_json,
+            Some(format!("info-7/{}.info.json", token.id))
         );
     }
 
@@ -705,7 +808,7 @@ mod tests {
         }
         assert!(dump.len() > 1024 * 1024, "dump is {} bytes", dump.len());
 
-        let mut record = SearchRecord::new(0);
+        let mut record = SearchRecord::new(0, String::new());
         absorb(&mut record, &dump);
         assert_eq!(record.candidates.len(), 50);
         let stored = serde_json::to_vec(&record).expect("the record serializes");
@@ -722,7 +825,7 @@ mod tests {
 
     #[test]
     fn reports_an_unparsable_search_line() {
-        let mut record = SearchRecord::new(0);
+        let mut record = SearchRecord::new(0, String::new());
         absorb(&mut record, "WARNING: something went wrong\n");
         let detail = finish_search(&mut record).expect_err("the line is not a result");
         assert!(detail.contains("WARNING: something went wrong"));
@@ -730,7 +833,7 @@ mod tests {
 
     #[test]
     fn drops_a_line_beyond_the_pending_cap() {
-        let mut record = SearchRecord::new(0);
+        let mut record = SearchRecord::new(0, String::new());
         absorb_search(&mut record, &vec![b'x'; MAX_PENDING_BYTES + 1]);
         assert!(record.pending.is_empty());
         assert!(record.discard_line);
@@ -741,7 +844,7 @@ mod tests {
 
     #[test]
     fn reads_a_real_download_report() {
-        let mut record = DownloadRecord::new(0, "key".to_string(), "key/abc.webm".to_string(), 900);
+        let mut record = DownloadRecord::new(0, "key".to_string(), test_token(), false, 900);
         absorb_download(&mut record, DOWNLOAD.as_bytes());
         assert!(record.pending.is_empty());
         assert_eq!(record.progress.bytes, 4_628_757);
@@ -759,7 +862,7 @@ mod tests {
 
     #[test]
     fn a_download_record_stays_small() {
-        let mut record = DownloadRecord::new(0, "key".to_string(), "key/abc.webm".to_string(), 900);
+        let mut record = DownloadRecord::new(0, "key".to_string(), test_token(), false, 900);
         absorb_download(&mut record, &vec![b'y'; MAX_PENDING_BYTES * 2]);
         absorb_download(&mut record, b"\ndownload:5/10\n");
         let stored = serde_json::to_vec(&record).expect("the record serializes");

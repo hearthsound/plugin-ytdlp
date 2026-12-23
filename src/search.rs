@@ -164,24 +164,37 @@ impl StoredCandidate {
     }
 }
 
+/// Parses one complete output line of a search that wrote no info JSON.
+#[cfg(test)]
+pub fn parse_line(line: &str) -> Result<Option<StoredCandidate>, String> {
+    parse_line_in(line, None)
+}
+
 /// Parses one complete output line.
 ///
 /// # Parameters
 ///
 /// - `line`: one line of `yt-dlp --print` output.
+/// - `info_dir`: the staging-relative folder the search wrote each result's
+///   `<id>.info.json` into, or `None` when it wrote none.
 ///
 /// # Returns
 ///
 /// `Ok(Some(candidate))` for a result the server can use, `Ok(None)` for a
 /// blank line and for a result without a page or without an audio-only
-/// selected format.
+/// selected format. With an `info_dir`, the candidate's token names the
+/// result's info JSON so its download can load it instead of extracting the
+/// page again.
 ///
 /// # Errors
 ///
 /// Returns a message naming the line when it is not a JSON result object, so
 /// the server log says what yt-dlp printed instead of the search silently
 /// returning nothing.
-pub fn parse_line(line: &str) -> Result<Option<StoredCandidate>, String> {
+pub fn parse_line_in(
+    line: &str,
+    info_dir: Option<&str>,
+) -> Result<Option<StoredCandidate>, String> {
     let line = line.trim();
     if line.is_empty() {
         return Ok(None);
@@ -192,11 +205,11 @@ pub fn parse_line(line: &str) -> Result<Option<StoredCandidate>, String> {
             excerpt(line)
         )
     })?;
-    Ok(candidate_from(video))
+    Ok(candidate_from(video, info_dir))
 }
 
 /// Builds a candidate from one parsed result.
-fn candidate_from(video: Video) -> Option<StoredCandidate> {
+fn candidate_from(video: Video, info_dir: Option<&str>) -> Option<StoredCandidate> {
     if video.id.is_empty() || video.title.is_empty() || video.format_id.is_empty() {
         return None;
     }
@@ -211,6 +224,7 @@ fn candidate_from(video: Video) -> Option<StoredCandidate> {
         format_id: video.format_id.clone(),
         ext,
         id: video.id.clone(),
+        info_json: info_dir.map(|dir| format!("{dir}/{}.info.json", video.id)),
     }
     .encode()
     .ok()?;
@@ -249,14 +263,22 @@ fn candidate_from(video: Video) -> Option<StoredCandidate> {
 ///
 /// # Returns
 ///
-/// `<title>.<ext>`, or `<uploader> - <title>.<ext>` when the title does not
-/// contain the uploader. The stem is trimmed of path separators and control
-/// characters, whitespace is collapsed and the stem is capped at
-/// [`MAX_NAME_CHARS`], with the result's id as the last fallback.
+/// `<title>.<ext>` when the title already names its artist, or
+/// `<uploader> - <title>.<ext>` otherwise. A title names its artist when it
+/// contains the uploader, or when it reads `Artist - Title` and the uploader
+/// is not a topic channel: a fan upload titled `AC/DC - Shoot to Thrill`
+/// keeps AC/DC as its artist, while a topic channel's bare song title, which
+/// may itself carry a dash (`Song - Remastered 2009`), is always prefixed.
+/// The stem is trimmed of path separators and control characters, whitespace
+/// is collapsed and the stem is capped at [`MAX_NAME_CHARS`], with the
+/// result's id as the last fallback.
 fn candidate_name(video: &Video) -> String {
     let title = sanitize(&video.title);
-    let uploader = channel_name(video.uploader.as_deref().or(video.channel.as_deref()));
-    let stem = if uploader.is_empty() || title.to_lowercase().contains(&uploader.to_lowercase()) {
+    let channel = video.uploader.as_deref().or(video.channel.as_deref());
+    let uploader = channel_name(channel);
+    let names_artist = title.to_lowercase().contains(&uploader.to_lowercase())
+        || (!is_topic_channel(channel) && has_artist_separator(&video.title));
+    let stem = if uploader.is_empty() || names_artist {
         title
     } else {
         sanitize(&format!("{uploader} - {title}"))
@@ -272,6 +294,23 @@ fn candidate_name(video: &Video) -> String {
     } else {
         format!("{stem}.{}", video.ext)
     }
+}
+
+/// Returns whether a channel name ends with the topic-channel suffix.
+fn is_topic_channel(name: Option<&str>) -> bool {
+    let name = name.map(str::trim).unwrap_or_default();
+    name.len()
+        .checked_sub(TOPIC_SUFFIX.len())
+        .and_then(|start| name.get(start..))
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(TOPIC_SUFFIX))
+}
+
+/// Returns whether a video title reads `Artist - Title`, with a hyphen, en
+/// dash, em dash or vertical bar between spaces.
+fn has_artist_separator(title: &str) -> bool {
+    [" - ", " \u{2013} ", " \u{2014} ", " | "]
+        .iter()
+        .any(|separator| title.contains(separator))
 }
 
 /// Returns an uploader name without a trailing topic-channel suffix.
@@ -494,9 +533,11 @@ mod tests {
             candidates[1].name,
             "Weyes Blood - Something to Believe.webm"
         );
+        // A title that already names its artist before a bar keeps it first,
+        // instead of the channel that posted it.
         assert_eq!(
             candidates[2].name,
-            "Pitchfork - Weyes Blood | \u{201c}Something to Believe\u{201d} | Midwinter 2019.webm"
+            "Weyes Blood | \u{201c}Something to Believe\u{201d} | Midwinter 2019.webm"
         );
     }
 
@@ -525,6 +566,30 @@ mod tests {
         assert_eq!(
             candidate_name(&video("AC/DC - Back in Black", None, "mp3")),
             "AC-DC - Back in Black.mp3"
+        );
+        assert_eq!(
+            candidate_name(&video(
+                "AC/DC - Shoot to Thrill",
+                Some("Metalero Melgar"),
+                "m4a"
+            )),
+            "AC-DC - Shoot to Thrill.m4a"
+        );
+        assert_eq!(
+            candidate_name(&video(
+                "Shoot to Thrill - Remastered 2003",
+                Some("AC/DC - Topic"),
+                "webm"
+            )),
+            "AC-DC - Shoot to Thrill - Remastered 2003.webm"
+        );
+        assert_eq!(
+            candidate_name(&video(
+                "Marina And The Diamonds | 07 Hollywood",
+                Some("Fan Uploads"),
+                "m4a"
+            )),
+            "Marina And The Diamonds | 07 Hollywood.m4a"
         );
         assert_eq!(
             candidate_name(&video("Line\nbreak\tSong", None, "opus")),
