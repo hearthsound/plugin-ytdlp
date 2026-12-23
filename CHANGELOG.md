@@ -5,7 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-23
+
+### Added
+
+- `playerClients` chooses which YouTube player clients yt-dlp asks first. The
+  default, `ios_producer`, gets audio without waiting out pre-roll ads, so a
+  download starts in about a second instead of after the ad.
+
+### Changed
+
+- A download reuses the video details its search already fetched, so it starts
+  sooner.
+- A video whose title already reads `Artist - Title` (or `Artist | Title`) keeps
+  that name instead of gaining the uploader's name in front, so fan uploads
+  match their songs.
+
+### Fixed
+
+- A download that fails before writing anything restarts once from the video
+  page with yt-dlp's own player clients.
 
 ## [0.3.0] - 2026-12-22
 
